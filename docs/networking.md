@@ -164,9 +164,12 @@ this order:
    through the Fedimint-operated relays.
 5. Retire the Iroh 0.35 relay only once every guardian runs the new release.
 
-Even without a custom relay, check after each restart that a client reaches the
-transitional identity: a returning relay-only client has to discover it and
-reach it through its new home relay.
+Even without a custom relay, check after each restart that a client reaches
+both identities over the route your clients actually use. In a deployment with
+relays, that is discovery and the identity's home relay; a returning client of
+the transitional identity has to find it on its new home relay. In a
+direct-only deployment (`FM_IROH_RELAYS_ENABLE=0`), that is a direct connection
+to the published addresses, so check it from outside your network.
 
 ### Transitional identity
 
@@ -176,8 +179,9 @@ falling back to the original identity. The guardian clears the advertisement on
 startup but keeps serving that identity, on the Fedimint-operated relays, so
 those clients stay connected. A client that learns the cleared metadata while running returns to
 the original identity when reopened. The transitional listener binds to
-`FM_BIND_API_NEXT`, which defaults to the API bind port plus 10, and only runs
-for a federation configured with the Iroh API.
+`FM_BIND_API_NEXT`, which defaults to the API bind port plus 10 (a random port
+when the API port is random or too high for that), and only runs for a
+federation configured with the Iroh API.
 
 A client that stored the transitional identity for every guardian and stays
 offline through the migration sends no requests to it, so a quiet `next` series
@@ -191,12 +195,18 @@ Earlier releases could turn the listener off with `--enable-iroh-next=false`,
 settings are now ignored with a warning; remove them. While the NixOS option is
 set to false, the module keeps the listener's port out of the firewall as
 before; to keep it closed once you remove the option, set
-`api_iroh_next.openFirewall = false`. If you had turned the listener off, check
-before upgrading that the UDP port of `FM_BIND_API_NEXT` (the API bind port plus
-10 by default) is free and, if clients connect directly rather than through a
-relay, that your firewall and NAT let it through.
+`api_iroh_next.openFirewall = false`.
 
-Also check that the UDP port of `FM_BIND_API` is free. The Iroh 0.35 listener
-fell back to a random port when that port was taken; now the guardian fails to
-start. Like the 0.35 listener, the new one also listens on the other IP family on the
-next port, without failing if that port is taken.
+The following UDP checks only matter when direct IP transports are enabled
+(the default); a guardian with `FM_IROH_P2P_ENABLE=0` binds no UDP sockets.
+If you had turned the listener off, check before upgrading that the UDP port of
+`FM_BIND_API_NEXT` is free and, if clients connect directly rather than through
+a relay, that your firewall and NAT let it through. Also check that the UDP port
+of `FM_BIND_API` is free: the Iroh 0.35 listener fell back to a random port when
+that port was taken, while now the guardian fails to start.
+
+Like the 0.35 listener, the configured identity also listens on the other IP
+family, without failing if it cannot. For an IPv4 API bind on port N, IPv6
+prefers port N+1 and falls back to a random port when N+1 is taken on IPv6; for
+an IPv6 API bind, IPv4 always uses a random port. Neither port is guaranteed, so
+do not rely on a firewall rule for it alone.
