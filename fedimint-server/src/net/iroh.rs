@@ -19,6 +19,7 @@ use iroh_next::address_lookup::{AddrFilter, DnsAddressLookup, PkarrPublisher, Pk
 use iroh_next::endpoint::presets::Minimal;
 use iroh_next::endpoint::{BindOpts, Builder, QuicTransportConfig};
 use iroh_next::{Endpoint, RelayMode, RelayUrl, TransportAddr};
+use socket2::{Domain, Protocol, Socket, Type};
 use tracing::{debug, info, warn};
 
 /// Child key of the separate Iroh 1.0 API identity earlier releases
@@ -83,7 +84,7 @@ fn bind_other_ip_family(builder: Builder, bind_addr: SocketAddr) -> anyhow::Resu
 
             // Iroh cannot fall back to another port itself, so check whether
             // the preferred one is free first.
-            if std::net::UdpSocket::bind(preferred).is_ok() {
+            if ipv6_udp_port_is_free(preferred) {
                 preferred
             } else {
                 SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
@@ -95,6 +96,17 @@ fn bind_other_ip_family(builder: Builder, bind_addr: SocketAddr) -> anyhow::Resu
     builder
         .bind_addr_with_opts(other, BindOpts::default().set_is_required(false))
         .context("Invalid Iroh bind address")
+}
+
+/// Whether an IPv6-only UDP socket, like the one Iroh binds, can bind `addr`.
+/// A plain wildcard socket would also claim the IPv4 port on some systems, so
+/// an unrelated IPv4 socket would make the port look taken.
+fn ipv6_udp_port_is_free(addr: SocketAddr) -> bool {
+    let Ok(socket) = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)) else {
+        return false;
+    };
+
+    socket.set_only_v6(true).is_ok() && socket.bind(&addr.into()).is_ok()
 }
 
 /// The Iroh 1.x API listeners of a federation configured with the Iroh API.

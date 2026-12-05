@@ -403,3 +403,54 @@ async fn dual_stack_api_endpoint_falls_back_when_the_next_port_is_taken() -> any
 
     Ok(())
 }
+
+/// An IPv4 socket on the port after the IPv4 primary does not stop the IPv6
+/// socket from using it, since Iroh binds IPv6 only.
+#[tokio::test]
+async fn dual_stack_api_endpoint_keeps_the_next_ipv6_port_next_to_an_ipv4_occupant()
+-> anyhow::Result<()> {
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+
+    if UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).is_err() {
+        // The host has no IPv6, so there is no route to preserve.
+        return Ok(());
+    }
+
+    // Find an IPv4 port whose next port is free on IPv6 and hold the next
+    // port on IPv4 only.
+    let (ipv4_port, occupant) = (0..100)
+        .find_map(|_| {
+            let port = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
+                .ok()?
+                .local_addr()
+                .ok()?
+                .port();
+            let next = port.checked_add(1)?;
+            let occupant = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, next)).ok()?;
+            super::ipv6_udp_port_is_free(SocketAddr::from((Ipv6Addr::UNSPECIFIED, next)))
+                .then_some((port, occupant))
+        })
+        .expect("found a free port pair");
+
+    let api = build_iroh_v1_endpoint(
+        iroh_next::SecretKey::from_bytes(&[49; 32]),
+        SocketAddr::from((Ipv4Addr::UNSPECIFIED, ipv4_port)),
+        IpFamilies::Both,
+        None,
+        Vec::new(),
+        b"test-api",
+    )
+    .await?;
+
+    let ipv6 = api
+        .bound_sockets()
+        .into_iter()
+        .find(SocketAddr::is_ipv6)
+        .expect("dual-stack endpoint binds an IPv6 socket");
+    assert_eq!(ipv6.port(), ipv4_port + 1);
+
+    drop(occupant);
+    api.close().await;
+
+    Ok(())
+}

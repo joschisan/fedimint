@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context as _, bail, ensure};
+use anyhow::{bail, ensure};
 use async_channel::Sender;
 use db::{ServerDbMigrationContext, get_global_database_migrations};
 use fedimint_api_client::api::DynGlobalApi;
@@ -100,22 +100,34 @@ fn api_secrets_are_only_accepted_without_the_iroh_api() {
         .expect_err("the iroh api cannot enforce secrets");
 }
 
+/// Bind the transitional listener on the API port plus ten unless overridden.
+/// A random API port gives it a random port too, and so does an API port too
+/// high to add ten to.
 fn resolve_iroh_next_api_bind(
     api_bind: SocketAddr,
     iroh_next_api_settings: &IrohNextApiSettings,
-) -> anyhow::Result<SocketAddr> {
+) -> SocketAddr {
     if let Some(bind) = iroh_next_api_settings.bind_override() {
-        return Ok(bind);
+        return bind;
     }
 
-    let mut bind = api_bind;
-    bind.set_port(
-        bind.port()
-            .checked_add(10)
-            .context("Default Iroh 1.0 API bind port would overflow")?,
-    );
+    let port = match api_bind.port() {
+        0 => 0,
+        port => port.checked_add(10).unwrap_or_else(|| {
+            warn!(
+                target: LOG_CONSENSUS,
+                api_port = port,
+                "API port too high to bind the transitional Iroh API listener ten ports above it, \
+                 binding it on a random port instead"
+            );
+            0
+        }),
+    };
 
-    Ok(bind)
+    let mut bind = api_bind;
+    bind.set_port(port);
+
+    bind
 }
 
 /// Bind the Iroh API listeners. Federations without the Iroh API never
@@ -135,7 +147,7 @@ async fn prepare_iroh_api_endpoints(
     // the same ed25519 keys, so the identity is unchanged.
     let api_sk = iroh_next::SecretKey::from_bytes(&iroh_api_sk.to_bytes());
     let transitional_sk = derive_iroh_v1_api_secret_key(&cfg.private.broadcast_secret_key);
-    let transitional_bind = resolve_iroh_next_api_bind(api_bind, iroh_next_api_settings)?;
+    let transitional_bind = resolve_iroh_next_api_bind(api_bind, iroh_next_api_settings);
 
     let endpoints = bind_iroh_api_endpoints(
         api_sk,
