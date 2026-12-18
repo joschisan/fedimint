@@ -1,3 +1,4 @@
+use bip445::{PublicNonce, SignatureShare};
 use bitcoin::{TxOut, Txid};
 use fedimint_core::encoding::{Decodable, Encodable};
 use fedimint_core::{PeerId, impl_db_lookup, impl_db_record};
@@ -21,6 +22,8 @@ pub enum DbKeyPrefix {
     Signatures = 0x37,
     UnconfirmedTx = 0x38,
     FederationWallet = 0x39,
+    NonceLog = 0x3A,
+    SignatureShares = 0x3B,
 }
 
 impl std::fmt::Display for DbKeyPrefix {
@@ -179,3 +182,59 @@ impl_db_record!(
 );
 
 impl_db_lookup!(key = FeeRateVoteKey, query_prefix = FeeRateVotePrefix);
+
+/// One guardian's entry in the nonce log of an unsigned transaction of a
+/// `Frost` federation, one public nonce pair per transaction input.
+#[derive(Clone, Debug, Encodable, Decodable, Serialize)]
+pub struct NonceEntry(pub PeerId, pub Vec<PublicNonce>);
+
+/// The append-only log of the accepted nonce entries for an unsigned
+/// transaction. Consecutive chunks of threshold entries form the signing
+/// sessions: session s consists of the entries [s * t, (s + 1) * t). The
+/// incomplete tail chunk holds the guardians available for the next session.
+#[derive(Clone, Debug, Encodable, Decodable, Serialize)]
+pub struct NonceLogKey(pub Txid, pub u64);
+
+#[derive(Clone, Debug, Encodable, Decodable)]
+pub struct NonceLogTxidPrefix(pub Txid);
+
+#[derive(Clone, Debug, Encodable, Decodable)]
+pub struct NonceLogPrefix;
+
+impl_db_record!(
+    key = NonceLogKey,
+    value = NonceEntry,
+    db_prefix = DbKeyPrefix::NonceLog,
+);
+
+impl_db_lookup!(key = NonceLogKey, query_prefix = NonceLogTxidPrefix);
+
+impl_db_lookup!(key = NonceLogKey, query_prefix = NonceLogPrefix);
+
+/// The signature shares responding to a nonce entry, one share per transaction
+/// input, stored under the same index as the entry in the nonce log. A session
+/// is complete once every index of its chunk has a response.
+#[derive(Clone, Debug, Encodable, Decodable, Serialize)]
+pub struct SignatureSharesKey(pub Txid, pub u64);
+
+#[derive(Clone, Debug, Encodable, Decodable)]
+pub struct SignatureSharesTxidPrefix(pub Txid);
+
+#[derive(Clone, Debug, Encodable, Decodable)]
+pub struct SignatureSharesPrefix;
+
+impl_db_record!(
+    key = SignatureSharesKey,
+    value = Vec<SignatureShare>,
+    db_prefix = DbKeyPrefix::SignatureShares,
+);
+
+impl_db_lookup!(
+    key = SignatureSharesKey,
+    query_prefix = SignatureSharesTxidPrefix
+);
+
+impl_db_lookup!(
+    key = SignatureSharesKey,
+    query_prefix = SignatureSharesPrefix
+);

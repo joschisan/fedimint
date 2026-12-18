@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 
+use anyhow::Context as _;
 use async_trait::async_trait;
+use bitcoin::secp256k1::{self, SECP256K1};
 use bls12_381::{G1Affine, G1Projective, G2Affine, G2Projective, Scalar};
 use fedimint_core::encoding::{Decodable, Encodable};
 use fedimint_core::module::registry::ModuleDecoderRegistry;
@@ -39,6 +41,39 @@ pub fn eval_poly_g2(coefficients: &[G2Projective], peer: &PeerId) -> G2Affine {
         .to_affine()
 }
 
+/// Evaluates a public polynomial over secp256k1 at the peer's evaluation point.
+/// Fails if an intermediate value is the point at infinity, which is negligible
+/// for commitments to random polynomials.
+pub fn eval_poly_secp(
+    coefficients: &[secp256k1::PublicKey],
+    peer: &PeerId,
+) -> anyhow::Result<secp256k1::PublicKey> {
+    let mut coefficients = coefficients.iter().copied().rev();
+
+    let mut accumulator = coefficients
+        .next()
+        .context("The polynomial commitment is empty")?;
+
+    for coefficient in coefficients {
+        accumulator = accumulator
+            .mul_tweak(SECP256K1, &scalar_secp(peer))
+            .expect("The evaluation point is nonzero")
+            .combine(&coefficient)
+            .context("The evaluation hit the point at infinity")?;
+    }
+
+    Ok(accumulator)
+}
+
+// Offset by 1, since evaluating a poly at 0 reveals the secret
+pub fn scalar_secp(peer: &PeerId) -> secp256k1::Scalar {
+    let mut bytes = [0; 32];
+
+    bytes[24..].copy_from_slice(&(peer.to_usize() as u64 + 1).to_be_bytes());
+
+    secp256k1::Scalar::from_be_bytes(bytes).expect("A u64 is smaller than the curve order")
+}
+
 // TODO: this trait is only needed to break the `DkgHandle` impl
 // from it's definition that is still in `fedimint-core`
 #[async_trait]
@@ -48,6 +83,12 @@ pub trait PeerHandleOps {
     async fn run_dkg_g1(&self) -> anyhow::Result<(Vec<G1Projective>, Scalar)>;
 
     async fn run_dkg_g2(&self) -> anyhow::Result<(Vec<G2Projective>, Scalar)>;
+
+    /// Runs a Pedersen DKG over secp256k1, returning the commitment to the
+    /// aggregate polynomial and our secret key share.
+    async fn run_dkg_secp(
+        &self,
+    ) -> anyhow::Result<(Vec<secp256k1::PublicKey>, secp256k1::SecretKey)>;
 
     /// Exchanges a `DkgPeerMsg::Module(Vec<u8>)` with all peers. All peers are
     /// required to be online and submit a response for this to return

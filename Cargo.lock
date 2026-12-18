@@ -5128,6 +5128,7 @@ name = "fedimint-walletv2-common"
 version = "0.14.0-alpha"
 dependencies = [
  "bitcoin",
+ "fedimint-bip445",
  "fedimint-core",
  "miniscript",
  "secp256k1",
@@ -5144,6 +5145,7 @@ dependencies = [
  "async-trait",
  "bitcoin",
  "erased-serde",
+ "fedimint-bip445",
  "fedimint-core",
  "fedimint-logging",
  "fedimint-metrics",

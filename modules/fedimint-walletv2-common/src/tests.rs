@@ -146,3 +146,32 @@ fn shared_tweak_rejects_point_at_infinity() {
     assert!(std::panic::catch_unwind(|| descriptor(&pks, &tweak)).is_err());
     assert!(std::panic::catch_unwind(|| reference_descriptor(&pks, &tweak)).is_err());
 }
+
+#[test]
+fn frost_transactions_have_constant_size() {
+    use bip445::AggregatePublicKey;
+
+    use super::config::{FeeConsensus, WalletConfigConsensus, WalletDescriptor};
+
+    for n in [1, 4, 7, 20] {
+        let pks = (0..n)
+            .map(|peer| {
+                let sk = SecretKey::new(&mut secp256k1::rand::thread_rng());
+
+                (PeerId::from(peer), sk.public_key(secp256k1::SECP256K1))
+            })
+            .collect::<BTreeMap<PeerId, PublicKey>>();
+
+        let agg_pk = AggregatePublicKey(pks[&PeerId::from(0)]);
+
+        let config = WalletConfigConsensus::new(
+            pks,
+            WalletDescriptor::Frost(agg_pk),
+            FeeConsensus::new(0).expect("Relative fee is within range"),
+            bitcoin::Network::Regtest,
+        );
+
+        assert_eq!(config.send_tx_vbytes, 154);
+        assert_eq!(config.receive_tx_vbytes, 169);
+    }
+}

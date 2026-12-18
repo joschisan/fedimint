@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use bip445::AggregatePublicKey;
 use bitcoin::Network;
 use bitcoin::hashes::{Hash, sha256};
 use fedimint_core::config::ExcessiveRelativeFeeError;
@@ -9,7 +10,7 @@ use fedimint_core::{Amount, PeerId, plugin_types_trait_impl_config, weight_to_vb
 use secp256k1::{PublicKey, SecretKey};
 use serde::{Deserialize, Serialize};
 
-use crate::{WalletCommonInit, descriptor};
+use crate::{WalletCommonInit, descriptor as wsh_descriptor};
 
 plugin_types_trait_impl_config!(
     WalletCommonInit,
@@ -27,12 +28,15 @@ pub struct WalletConfig {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WalletConfigPrivate {
+    /// Our key of the bitcoin multisig, or our secret key share of a `Frost`
+    /// federation
     pub bitcoin_sk: SecretKey,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Encodable, Decodable)]
 pub struct WalletConfigConsensus {
-    /// The public keys for the bitcoin multisig
+    /// The public keys for the bitcoin multisig, or the public key shares of
+    /// a `Frost` federation
     pub bitcoin_pks: BTreeMap<PeerId, PublicKey>,
     /// The kind of descriptor the federation uses for the multisig.
     pub descriptor: WalletDescriptor,
@@ -75,8 +79,13 @@ impl WalletConfigConsensus {
     /// | 18        | 530  | 920     |
     /// | 19        | 539  | 937     |
     /// | 20        | 565  | 991     |
+    ///
+    /// A `Frost` federation spends with a single BIP340 signature regardless
+    /// of its size, so its send and receive transactions take 154 and 169
+    /// vbytes.
     pub fn new(
         bitcoin_pks: BTreeMap<PeerId, PublicKey>,
+        descriptor: WalletDescriptor,
         fee_consensus: FeeConsensus,
         network: Network,
     ) -> Self {
@@ -87,10 +96,17 @@ impl WalletConfigConsensus {
             + 4 // up to 2 outputs
             + 4 * 4; // nLockTime
 
-        let change_witness_weight = descriptor(&bitcoin_pks, &sha256::Hash::all_zeros())
-            .max_weight_to_satisfy()
-            .expect("Cannot satisfy the change descriptor.")
-            .to_wu();
+        let change_witness_weight = match descriptor {
+            WalletDescriptor::Wsh => wsh_descriptor(&bitcoin_pks, &sha256::Hash::all_zeros())
+                .max_weight_to_satisfy()
+                .expect("Cannot satisfy the change descriptor.")
+                .to_wu(),
+            WalletDescriptor::Frost(..) => {
+                1 // Witness item count
+                + 1 // Signature length
+                + 64
+            } // Signature
+        };
 
         let change_input_weight = 32 * 4 // txid
             + 4 * 4 // vout
@@ -108,7 +124,7 @@ impl WalletConfigConsensus {
 
         Self {
             bitcoin_pks,
-            descriptor: WalletDescriptor::Wsh,
+            descriptor,
             send_tx_vbytes: weight_to_vbytes(
                 tx_overhead_weight
                     + change_input_weight
@@ -218,16 +234,20 @@ fn test_fee_consensus() {
     );
 }
 
-/// Which kind of bitcoin descriptor the federation uses. Currently only `Wsh`
-/// is defined, we can expand in the future.
+/// Which kind of bitcoin descriptor the federation uses.
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize, Encodable, Decodable)]
 pub enum WalletDescriptor {
+    /// A P2WSH sorted multisig over the guardian keys.
     Wsh,
+    /// A P2TR key spend by the FROST aggregate key, signed by a threshold of
+    /// guardians as specified in BIP 445.
+    Frost(AggregatePublicKey),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize, Encodable, Decodable)]
 pub struct WalletClientConfig {
-    /// The public keys for the bitcoin multisig
+    /// The public keys for the bitcoin multisig, or the public key shares of
+    /// a `Frost` federation
     pub bitcoin_pks: BTreeMap<PeerId, PublicKey>,
     /// The kind of descriptor the federation uses for the multisig.
     pub descriptor: WalletDescriptor,

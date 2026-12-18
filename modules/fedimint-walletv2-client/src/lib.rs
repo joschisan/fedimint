@@ -62,7 +62,7 @@ use fedimint_walletv2_common::endpoint_constants::OUTPUT_INFO_SLICE_SIZE;
 use fedimint_walletv2_common::{
     BLOCK_COUNT_VOTE_DELAY, KIND, OutputInfo, PendingOutput, PendingOutputs, StandardScript,
     TxInfo, WalletCommonInit, WalletInput, WalletInputV0, WalletModuleTypes, WalletOutput,
-    WalletOutputV0, descriptor, is_potential_receive,
+    WalletOutputV0, is_potential_receive, script_pubkey,
 };
 use futures::StreamExt;
 use receive_sm::{ReceiveSMCommon, ReceiveSMState, ReceiveStateMachine};
@@ -977,14 +977,17 @@ impl WalletClientModule {
     }
 
     fn derive_address(&self, account: Account, index: u64) -> Address {
-        descriptor(
+        let script_pubkey = script_pubkey(
             &self.cfg.bitcoin_pks,
+            &self.cfg.descriptor,
             &self
                 .derive_tweak(account, index)
                 .public_key()
                 .consensus_hash(),
-        )
-        .address(self.cfg.network)
+        );
+
+        Address::from_script(&script_pubkey, self.cfg.network)
+            .expect("A P2WSH or P2TR script has an address")
     }
 
     fn derive_tweak(&self, account: Account, index: u64) -> Keypair {

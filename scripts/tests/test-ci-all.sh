@@ -215,6 +215,14 @@ function walletv2_module() {
 }
 export -f walletv2_module
 
+function walletv2_module_frost() {
+  # older clients cannot decode the config of a FROST federation, so we skip for backwards-compatibility tests
+  if [ -z "${FM_BACKWARDS_COMPATIBILITY_TEST:-}" ]; then
+    fm-run-test "${FUNCNAME[0]}" env FM_OFFLINE_NODES=0 FM_WALLETV2_FROST=1 ./scripts/tests/walletv2-module-test.sh
+  fi
+}
+export -f walletv2_module_frost
+
 function mintv2_module_test() {
   # mintv2 tests don't support different versions, so we skip for backwards-compatibility tests
   if [ -z "${FM_BACKWARDS_COMPATIBILITY_TEST:-}" ]; then
@@ -366,6 +374,14 @@ function bckn_bitcoind_walletv2() {
 }
 export -f bckn_bitcoind_walletv2
 
+function bckn_bitcoind_walletv2_frost() {
+  # backend tests don't support different versions, so we skip for backwards-compatibility tests
+  if [ -z "${FM_BACKWARDS_COMPATIBILITY_TEST:-}" ]; then
+    fm-run-test "${FUNCNAME[0]}" env FM_TEST_ONLY=bitcoind FM_BITCOIND_TEST_ONLY=walletv2 FM_WALLETV2_FROST=1 ./scripts/tests/backend-test.sh
+  fi
+}
+export -f bckn_bitcoind_walletv2_frost
+
 function bckn_bitcoind_mintv2() {
   # backend tests don't support different versions, so we skip for backwards-compatibility tests
   if [ -z "${FM_BACKWARDS_COMPATIBILITY_TEST:-}" ]; then
@@ -495,6 +511,7 @@ tests_to_run_in_parallel+=(
   "bckn_bitcoind_ln"
   "bckn_bitcoind_lnv2"
   "bckn_bitcoind_walletv2"
+  "bckn_bitcoind_walletv2_frost"
   "bckn_bitcoind_mintv2"
   "bckn_gw_client"
   "bckn_gw_not_client"
@@ -524,6 +541,7 @@ tests_to_run_in_parallel+=(
   "lnv2_module_direct_htlc"
   "lnv1_lnv2_swap"
   "walletv2_module"
+  "walletv2_module_frost"
   "mintv2_module_test"
   "devimint_cli_test"
   "devimint_cli_test_single"

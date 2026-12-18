@@ -377,6 +377,9 @@ async fn test_server_db_migrations() -> anyhow::Result<()> {
                         "the federation wallet must round-trip unchanged"
                     );
                 }
+                // Only `Frost` federations write these tables, and they postdate the
+                // v0 snapshot, so there is nothing to decode yet.
+                DbKeyPrefix::NonceLog | DbKeyPrefix::SignatureShares => {}
             }
         }
 

@@ -12,6 +12,7 @@
 
 pub mod db;
 pub mod envs;
+mod frost;
 mod metrics;
 mod pending;
 #[cfg(test)]
@@ -20,6 +21,7 @@ mod tests;
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, anyhow, bail, ensure};
+use bip445::AggregatePublicKey;
 use bitcoin::absolute::LockTime;
 use bitcoin::hashes::{Hash, sha256};
 use bitcoin::secp256k1::Secp256k1;
@@ -36,7 +38,7 @@ use db::{
     SignaturesKey, SignaturesPrefix, SignaturesTxidPrefix, SpentOutputKey, SpentOutputPrefix,
     TxInfoIndexKey, TxInfoIndexPrefix,
 };
-use envs::FM_WALLETV2_DISABLE_MEMPOOL_SCAN_ENV;
+use envs::{FM_WALLETV2_DISABLE_MEMPOOL_SCAN_ENV, FM_WALLETV2_FROST_ENV};
 use fedimint_core::config::{
     ServerModuleConfig, ServerModuleConsensusConfig, TypedServerModuleConfig,
     TypedServerModuleConsensusConfig,
@@ -47,7 +49,7 @@ use fedimint_core::db::{
 };
 use fedimint_core::encoding::{Decodable, Encodable};
 use fedimint_core::envs::{
-    FM_ENABLE_MODULE_WALLETV2_ENV, is_env_var_set_opt, is_running_in_test_env,
+    FM_ENABLE_MODULE_WALLETV2_ENV, is_env_var_set, is_env_var_set_opt, is_running_in_test_env,
 };
 use fedimint_core::module::audit::Audit;
 use fedimint_core::module::{
@@ -64,14 +66,14 @@ use fedimint_core::{
 use fedimint_logging::LOG_MODULE_WALLETV2;
 use fedimint_server_core::api::validate_page_range;
 use fedimint_server_core::bitcoin_rpc::ServerBitcoinRpcMonitor;
-use fedimint_server_core::config::{PeerHandleOps, PeerHandleOpsExt};
+use fedimint_server_core::config::{PeerHandleOps, PeerHandleOpsExt, eval_poly_secp, scalar_secp};
 use fedimint_server_core::migration::ServerModuleDbMigrationFn;
 use fedimint_server_core::{
     ConfigGenModuleArgs, EnvVarDoc, ServerModule, ServerModuleInit, ServerModuleInitArgs,
 };
 pub use fedimint_walletv2_common as common;
 use fedimint_walletv2_common::config::{
-    FeeConsensus, WalletClientConfig, WalletConfig, WalletConfigPrivate,
+    FeeConsensus, WalletClientConfig, WalletConfig, WalletConfigPrivate, WalletDescriptor,
 };
 use fedimint_walletv2_common::endpoint_constants::{
     CONSENSUS_BLOCK_COUNT_ENDPOINT, CONSENSUS_FEERATE_ENDPOINT, FEDERATION_WALLET_ENDPOINT,
@@ -84,7 +86,7 @@ use fedimint_walletv2_common::endpoint_constants::{
 pub use fedimint_walletv2_common::{BLOCK_COUNT_VOTE_DELAY, CONFIRMATION_FINALITY_DELAY};
 use fedimint_walletv2_common::{
     FederationWallet, MODULE_CONSENSUS_VERSION, PendingOutputs, TxInfo, WalletInputError,
-    WalletOutputError, descriptor, is_potential_receive, tweak_public_key,
+    WalletOutputError, descriptor, is_potential_receive, script_pubkey, tweak_public_key,
 };
 use futures::StreamExt;
 use miniscript::descriptor::Wsh;
@@ -97,8 +99,9 @@ use tokio::sync::watch;
 use tracing::{debug, info};
 
 use crate::db::{
-    BlockCountVoteKey, BlockCountVotePrefix, FeeRateVoteKey, FeeRateVotePrefix, TxInfoKey,
-    TxInfoPrefix, UnconfirmedTxKey, UnconfirmedTxPrefix, UnsignedTxKey, UnsignedTxPrefix,
+    BlockCountVoteKey, BlockCountVotePrefix, FeeRateVoteKey, FeeRateVotePrefix, NonceEntry,
+    NonceLogPrefix, SignatureSharesPrefix, TxInfoKey, TxInfoPrefix, UnconfirmedTxKey,
+    UnconfirmedTxPrefix, UnsignedTxKey, UnsignedTxPrefix,
 };
 use crate::metrics::{
     WALLET_BLOCK_COUNT, WALLET_INOUT_FEES_SATS, WALLET_INOUT_SATS, WALLET_PEGIN_FEES_SATS,
@@ -282,6 +285,26 @@ impl ModuleInit for WalletInit {
                         "Federation Wallet"
                     );
                 }
+                DbKeyPrefix::NonceLog => {
+                    push_db_pair_items!(
+                        dbtx,
+                        NonceLogPrefix,
+                        db::NonceLogKey,
+                        NonceEntry,
+                        wallet,
+                        "Wallet Nonce Log"
+                    );
+                }
+                DbKeyPrefix::SignatureShares => {
+                    push_db_pair_items!(
+                        dbtx,
+                        SignatureSharesPrefix,
+                        db::SignatureSharesKey,
+                        Vec<bip445::SignatureShare>,
+                        wallet,
+                        "Wallet Signature Shares"
+                    );
+                }
             }
         }
 
@@ -312,6 +335,12 @@ impl ServerModuleInit for WalletInit {
                 description: "Set to 1/true to stop scanning the mempool for pending receives. \
                               Peg-in progress is then only reported once a deposit is mined, as \
                               it already is on an esplora backend. Enabled by default.",
+            },
+            EnvVarDoc {
+                name: FM_WALLETV2_FROST_ENV,
+                description: "Set to 1/true while generating the config of a new federation to \
+                              have its wallet sign taproot key spends with FROST (BIP 445) \
+                              instead of a P2WSH multisig. Existing federations are unaffected.",
             },
         ]
     }
@@ -347,10 +376,27 @@ impl ServerModuleInit for WalletInit {
     ) -> BTreeMap<PeerId, ServerModuleConfig> {
         let fee_consensus = FeeConsensus::new(0).expect("Relative fee is within range");
 
-        let bitcoin_sks = peers
-            .iter()
-            .map(|peer| (*peer, SecretKey::new(&mut secp256k1::rand::thread_rng())))
-            .collect::<BTreeMap<PeerId, SecretKey>>();
+        let (bitcoin_sks, descriptor) = if is_env_var_set(FM_WALLETV2_FROST_ENV) {
+            let polynomial = (0..peers.to_num_peers().threshold())
+                .map(|_| SecretKey::new(&mut secp256k1::rand::thread_rng()))
+                .collect::<Vec<SecretKey>>();
+
+            let bitcoin_sks = peers
+                .iter()
+                .map(|peer| (*peer, eval_poly_sk(&polynomial, peer)))
+                .collect::<BTreeMap<PeerId, SecretKey>>();
+
+            let agg_pk = AggregatePublicKey(polynomial[0].public_key(secp256k1::SECP256K1));
+
+            (bitcoin_sks, WalletDescriptor::Frost(agg_pk))
+        } else {
+            let bitcoin_sks = peers
+                .iter()
+                .map(|peer| (*peer, SecretKey::new(&mut secp256k1::rand::thread_rng())))
+                .collect::<BTreeMap<PeerId, SecretKey>>();
+
+            (bitcoin_sks, WalletDescriptor::Wsh)
+        };
 
         let bitcoin_pks = bitcoin_sks
             .iter()
@@ -364,6 +410,7 @@ impl ServerModuleInit for WalletInit {
                     private: WalletConfigPrivate { bitcoin_sk },
                     consensus: WalletConfigConsensus::new(
                         bitcoin_pks.clone(),
+                        descriptor.clone(),
                         fee_consensus.clone(),
                         args.network,
                     ),
@@ -381,17 +428,38 @@ impl ServerModuleInit for WalletInit {
     ) -> anyhow::Result<ServerModuleConfig> {
         let fee_consensus = FeeConsensus::new(0).expect("Relative fee is within range");
 
-        let (bitcoin_sk, bitcoin_pk) = secp256k1::generate_keypair(&mut OsRng);
+        let (bitcoin_sk, bitcoin_pks, descriptor) = if is_env_var_set(FM_WALLETV2_FROST_ENV) {
+            let (polynomial, bitcoin_sk) = peers.run_dkg_secp().await?;
 
-        let bitcoin_pks: BTreeMap<PeerId, PublicKey> = peers
-            .exchange_encodable(bitcoin_pk)
-            .await?
-            .into_iter()
-            .collect();
+            let bitcoin_pks = peers
+                .num_peers()
+                .peer_ids()
+                .map(|peer| Ok((peer, eval_poly_secp(&polynomial, &peer)?)))
+                .collect::<anyhow::Result<BTreeMap<PeerId, PublicKey>>>()?;
+
+            let agg_pk = AggregatePublicKey(polynomial[0]);
+
+            (bitcoin_sk, bitcoin_pks, WalletDescriptor::Frost(agg_pk))
+        } else {
+            let (bitcoin_sk, bitcoin_pk) = secp256k1::generate_keypair(&mut OsRng);
+
+            let bitcoin_pks: BTreeMap<PeerId, PublicKey> = peers
+                .exchange_encodable(bitcoin_pk)
+                .await?
+                .into_iter()
+                .collect();
+
+            (bitcoin_sk, bitcoin_pks, WalletDescriptor::Wsh)
+        };
 
         let config = WalletConfig {
             private: WalletConfigPrivate { bitcoin_sk },
-            consensus: WalletConfigConsensus::new(bitcoin_pks, fee_consensus, args.network),
+            consensus: WalletConfigConsensus::new(
+                bitcoin_pks,
+                descriptor,
+                fee_consensus,
+                args.network,
+            ),
         };
 
         Ok(config.to_erased())
@@ -451,23 +519,37 @@ impl ServerModule for Wallet {
         &'a self,
         dbtx: &mut DatabaseTransaction<'_>,
     ) -> Vec<WalletConsensusItem> {
-        let mut items = dbtx
+        let unsigned_txs = dbtx
             .find_by_prefix(&UnsignedTxPrefix)
             .await
-            .map(|(key, unsigned_tx)| {
-                let signatures = self.sign_tx(&unsigned_tx);
-
-                self.verify_signatures(
-                    &unsigned_tx,
-                    &signatures,
-                    self.cfg.private.bitcoin_sk.public_key(secp256k1::SECP256K1),
-                )
-                .expect("Our signatures failed verification against our private key");
-
-                WalletConsensusItem::Signatures(key.0, signatures)
-            })
-            .collect::<Vec<WalletConsensusItem>>()
+            .map(|(key, unsigned_tx)| (key.0, unsigned_tx))
+            .collect::<Vec<(Txid, FederationTx)>>()
             .await;
+
+        let mut items = Vec::new();
+
+        for (txid, unsigned_tx) in unsigned_txs {
+            match self.cfg.consensus.descriptor {
+                WalletDescriptor::Wsh => {
+                    let signatures = self.sign_tx(&unsigned_tx);
+
+                    self.verify_signatures(
+                        &unsigned_tx,
+                        &signatures,
+                        self.cfg.private.bitcoin_sk.public_key(secp256k1::SECP256K1),
+                    )
+                    .expect("Our signatures failed verification against our private key");
+
+                    items.push(WalletConsensusItem::Signatures(txid, signatures));
+                }
+                WalletDescriptor::Frost(..) => {
+                    items.extend(
+                        self.signing_session_proposal(dbtx, txid, &unsigned_tx)
+                            .await,
+                    );
+                }
+            }
+        }
 
         if let Some(status) = self.btc_rpc.status() {
             assert_eq!(status.network, self.cfg.consensus.network);
@@ -532,7 +614,29 @@ impl ServerModule for Wallet {
                 Ok(())
             }
             WalletConsensusItem::Signatures(txid, signatures) => {
+                ensure!(
+                    self.cfg.consensus.descriptor == WalletDescriptor::Wsh,
+                    "The federation signs with FROST"
+                );
+
                 self.process_signatures(dbtx, txid, signatures, peer).await
+            }
+            WalletConsensusItem::Nonces(txid, nonces) => {
+                ensure!(
+                    self.cfg.consensus.descriptor != WalletDescriptor::Wsh,
+                    "The federation does not sign with FROST"
+                );
+
+                self.process_nonces(dbtx, txid, nonces, peer).await
+            }
+            WalletConsensusItem::SignatureShares(txid, shares, nonces) => {
+                ensure!(
+                    self.cfg.consensus.descriptor != WalletDescriptor::Wsh,
+                    "The federation does not sign with FROST"
+                );
+
+                self.process_signature_shares(dbtx, txid, shares, nonces, peer)
+                    .await
             }
             WalletConsensusItem::Default { variant, .. } => Err(anyhow!(
                 "Received wallet consensus item with unknown variant {variant}"
@@ -561,11 +665,7 @@ impl ServerModule for Wallet {
             .await
             .ok_or(WalletInputError::UnknownOutputIndex)?;
 
-        let tweaked_pubkey = self
-            .descriptor(&input.tweak.consensus_hash())
-            .script_pubkey();
-
-        if tracked_output.script_pubkey != tweaked_pubkey {
+        if tracked_output.script_pubkey != self.script_pubkey(&input.tweak.consensus_hash()) {
             return Err(WalletInputError::WrongTweak);
         }
 
@@ -615,7 +715,7 @@ impl ServerModule for Wallet {
                 ],
                 output: vec![TxOut {
                     value: change_value,
-                    script_pubkey: self.descriptor(&wallet.consensus_hash()).script_pubkey(),
+                    script_pubkey: self.script_pubkey(&wallet.consensus_hash()),
                 }],
             };
 
@@ -761,7 +861,7 @@ impl ServerModule for Wallet {
             output: vec![
                 TxOut {
                     value: change_value,
-                    script_pubkey: self.descriptor(&wallet.consensus_hash()).script_pubkey(),
+                    script_pubkey: self.script_pubkey(&wallet.consensus_hash()),
                 },
                 TxOut {
                     value: output.value,
@@ -1356,6 +1456,14 @@ impl Wallet {
             .await
     }
 
+    fn script_pubkey(&self, tweak: &sha256::Hash) -> bitcoin::ScriptBuf {
+        script_pubkey(
+            &self.cfg.consensus.bitcoin_pks,
+            &self.cfg.consensus.descriptor,
+            tweak,
+        )
+    }
+
     fn descriptor(&self, tweak: &sha256::Hash) -> Wsh<secp256k1::PublicKey> {
         descriptor(&self.cfg.consensus.bitcoin_pks, tweak)
     }
@@ -1481,7 +1589,14 @@ impl Wallet {
         dbtx.find_by_range(OutputKey(start_index)..OutputKey(end_index))
             .await
             .filter_map(|entry| {
-                std::future::ready(entry.1.1.script_pubkey.is_p2wsh().then(|| OutputInfo {
+                let script = &entry.1.1.script_pubkey;
+
+                let is_receive = match self.cfg.consensus.descriptor {
+                    WalletDescriptor::Wsh => script.is_p2wsh(),
+                    WalletDescriptor::Frost(..) => script.is_p2tr(),
+                };
+
+                std::future::ready(is_receive.then(|| OutputInfo {
                     index: entry.0.0,
                     script: entry.1.1.script_pubkey,
                     value: entry.1.1.value,
@@ -1572,8 +1687,13 @@ impl Wallet {
     }
 
     /// Export recovery keys for federation shutdown. Returns None if the
-    /// federation wallet has not been initialized yet.
+    /// federation wallet has not been initialized yet or the federation signs
+    /// with FROST, whose key shares the recovery tool cannot use.
     pub async fn recovery_keys_ui(&self) -> Option<(BTreeMap<PeerId, String>, String)> {
+        if self.cfg.consensus.descriptor != WalletDescriptor::Wsh {
+            return None;
+        }
+
         let wallet = self.federation_wallet_ui().await?;
 
         let pks = self
@@ -1598,6 +1718,22 @@ impl Wallet {
 
         Some((pks, sk))
     }
+}
+
+/// Evaluates the dealer's secret polynomial at the peer's evaluation point.
+fn eval_poly_sk(coefficients: &[SecretKey], peer: &PeerId) -> SecretKey {
+    coefficients
+        .iter()
+        .copied()
+        .rev()
+        .reduce(|accumulator, coefficient| {
+            accumulator
+                .mul_tweak(&scalar_secp(peer))
+                .expect("The evaluation point is nonzero")
+                .add_tweak(&Scalar::from(coefficient))
+                .expect("An intermediate value of a random polynomial is zero with negligible probability")
+        })
+        .expect("The polynomial has at least one coefficient")
 }
 
 fn calculate_pegin_metrics(
